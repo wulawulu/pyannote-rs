@@ -27,10 +27,10 @@ impl Default for SegmentationConfig {
         Self {
             duration_s: 10.0,
             step_s: 0.5,
-            threshold_on: 0.5,
-            threshold_off: 0.35,
-            min_duration_on_s: 0.2,
-            min_duration_off_s: 0.1,
+            threshold_on: 0.3,
+            threshold_off: 0.2,
+            min_duration_on_s: 0.0,
+            min_duration_off_s: 0.0,
         }
     }
 }
@@ -116,6 +116,23 @@ pub fn get_segments<P: AsRef<Path>>(
         }
     }
 
+    if all_segments.is_empty() {
+        for (start, end) in fallback_vad_intervals(&scores, audio_f32.len(), sr) {
+            let start_idx = (start * sr as f64).floor().max(0.0) as usize;
+            let end_idx = (end * sr as f64).ceil().max(0.0) as usize;
+            let end_idx = end_idx.min(audio_f32.len());
+            let segment_i16: Vec<i16> = audio_f32[start_idx.min(end_idx)..end_idx]
+                .iter()
+                .map(|x| (*x * 32768.0).clamp(i16::MIN as f32, i16::MAX as f32) as i16)
+                .collect();
+            all_segments.push(Segment {
+                start,
+                end,
+                samples: segment_i16,
+            });
+        }
+    }
+
     all_segments.sort_by(|a, b| a.start.total_cmp(&b.start));
     let mut queue: VecDeque<Segment> = all_segments.into();
     Ok(std::iter::from_fn(move || queue.pop_front().map(Ok)))
@@ -166,7 +183,7 @@ fn sliding_window_scores(
             .map(|i| extracted.0[i] as usize)
             .collect();
         let view = ArrayViewD::<f32>::from_shape(ndarray::IxDyn(&shape), extracted.1)?;
-        let normalized = normalize_output(view)?;
+        let normalized = maybe_apply_sigmoid(normalize_output(view)?);
 
         if first.is_none() {
             first = Some((normalized.nrows(), normalized.ncols()));
@@ -181,7 +198,11 @@ fn sliding_window_scores(
 
     let mut global_scores = Array2::<f32>::zeros((global_frames, tracks));
     let mut global_weights = vec![0.0f32; global_frames];
-    let weights = hann_weights(frames_per_window);
+    let weights = if starts.len() <= 1 {
+        vec![1.0; frames_per_window]
+    } else {
+        hann_weights(frames_per_window)
+    };
 
     for (start_sample, win_scores) in windows {
         let start_s = start_sample as f64 / sample_rate as f64;
@@ -327,6 +348,57 @@ fn debug_scores(scores: &Array2<f32>) {
     );
 }
 
+fn maybe_apply_sigmoid(mut scores: Array2<f32>) -> Array2<f32> {
+    let outside_unit_range = scores.iter().any(|v| *v < 0.0 || *v > 1.0);
+    if outside_unit_range {
+        for v in &mut scores {
+            *v = 1.0 / (1.0 + (-*v).exp());
+        }
+    }
+    scores
+}
+
+fn fallback_vad_intervals(
+    scores: &Array2<f32>,
+    n_samples: usize,
+    sample_rate: u32,
+) -> Vec<(f64, f64)> {
+    if scores.nrows() == 0 || scores.ncols() == 0 || n_samples == 0 {
+        return Vec::new();
+    }
+
+    let frame_hz = scores.nrows() as f64 / (n_samples as f64 / sample_rate as f64);
+    let mut active = vec![false; scores.nrows()];
+    for frame in 0..scores.nrows() {
+        let row = scores.row(frame);
+        let mut best_idx = 0usize;
+        let mut best = f32::MIN;
+        for (idx, value) in row.iter().enumerate() {
+            if *value > best {
+                best = *value;
+                best_idx = idx;
+            }
+        }
+        active[frame] = best_idx != 0;
+    }
+
+    let mut segments = Vec::new();
+    let mut i = 0usize;
+    while i < active.len() {
+        if !active[i] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < active.len() && active[i] {
+            i += 1;
+        }
+        let end = i;
+        segments.push((start as f64 / frame_hz, end as f64 / frame_hz));
+    }
+    segments
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,5 +428,32 @@ mod tests {
             let v = sum[i] / ws[i].max(1e-9);
             assert!((v - 0.7).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn sigmoid_is_applied_to_logits() {
+        let scores = Array2::from_shape_vec((2, 2), vec![-2.0, 0.0, 2.0, 4.0]).unwrap();
+        let out = maybe_apply_sigmoid(scores);
+        assert!(out[(0, 0)] > 0.0 && out[(0, 0)] < 0.5);
+        assert!(out[(1, 1)] < 1.0);
+    }
+
+    #[test]
+    fn fallback_vad_produces_segments_when_non_silence_track_wins() {
+        let scores = Array2::from_shape_vec(
+            (6, 3),
+            vec![
+                0.9, 0.1, 0.0, // silence
+                0.2, 0.8, 0.0, // speech
+                0.1, 0.7, 0.2, // speech
+                0.8, 0.1, 0.1, // silence
+                0.1, 0.1, 0.8, // speech
+                0.9, 0.1, 0.0, // silence
+            ],
+        )
+        .unwrap();
+        let segments = fallback_vad_intervals(&scores, 16_000, 16_000);
+        assert!(!segments.is_empty());
+        assert!(segments.len() >= 2);
     }
 }
