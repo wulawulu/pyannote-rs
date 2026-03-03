@@ -1,5 +1,5 @@
 use crate::{audio::AudioPreprocessor, session};
-use eyre::{Context, ContextCompat, Result};
+use eyre::{ContextCompat, Result};
 use ndarray::{Array2, ArrayViewD, Axis};
 use ort::session::Session;
 use std::{collections::VecDeque, path::Path};
@@ -40,13 +40,13 @@ pub fn inspect_onnx_io(session: &Session) -> (Vec<String>, Vec<String>, Vec<Stri
     let input_shapes = session
         .inputs
         .iter()
-        .map(|i| format!("{:?}", i.input_type.tensor_dimensions()))
+        .map(|i| format!("{:?}", i.input_type))
         .collect();
     let output_names = session.outputs.iter().map(|o| o.name.clone()).collect();
     let output_shapes = session
         .outputs
         .iter()
-        .map(|o| format!("{:?}", o.output_type.tensor_dimensions()))
+        .map(|o| format!("{:?}", o.output_type))
         .collect();
 
     (input_names, input_shapes, output_names, output_shapes)
@@ -226,7 +226,7 @@ fn normalize_output(view: ArrayViewD<'_, f32>) -> Result<Array2<f32>> {
             Ok(arr)
         }
         3 => {
-            let s = view.shape();
+            let s = view.shape().to_vec();
             let v3 = view.into_dimensionality::<ndarray::Ix3>()?;
             let batched = v3.index_axis(Axis(0), 0);
             let arr = if s[1] <= 8 && s[2] > s[1] {
